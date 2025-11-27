@@ -1,0 +1,297 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+      
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install black ruff mypy
+          pip install -r requirements.txt
+      
+      - name: Run Black
+        run: cd backend && black --check .
+      
+      - name: Run Ruff
+        run: cd backend && ruff check .
+      
+      - name: Run MyPy
+        run: cd backend && mypy src/ --ignore-missing-imports
+
+  test-backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: automl
+          POSTGRES_PASSWORD: automl
+          POSTGRES_DB: automl
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+      
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt
+          pip install pytest pytest-cov pytest-asyncio
+      
+      - name: Verify all agents exist
+        run: |
+          cd backend
+          python -c "
+          from src.agents.problem_statement import ProblemStatementAgent
+          from src.agents.data_collection import DataCollectionAgent
+          from src.agents.preprocessing import PreprocessingAgent
+          from src.agents.feature_engineering import FeatureEngineeringAgent
+          from src.agents.training import TrainingAgent
+          from src.agents.evaluation import EvaluationAgent
+          from src.agents.deployment import DeploymentAgent
+          from src.agents.report_generation import ReportGenerationAgent
+          print('✓ All 8 agents imported successfully')
+          "
+      
+      - name: Verify workflow orchestration
+        run: |
+          cd backend
+          python -c "
+          from src.orchestrator.workflow import MLWorkflowOrchestrator
+          orchestrator = MLWorkflowOrchestrator()
+          print('✓ Workflow orchestrator initialized with all agents')
+          "
+      
+      - name: Run tests
+        env:
+          DATABASE_URL: postgresql://automl:automl@localhost:5432/automl
+          REDIS_URL: redis://localhost:6379/0
+          OLLAMA_BASE_URL: http://localhost:11434
+          AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=test;BlobEndpoint=http://localhost:10000/devstoreaccount1;
+        run: |
+          cd backend
+          pytest tests/ --cov=src --cov-report=xml --cov-report=html -v
+      
+      - name: Upload coverage
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./backend/coverage.xml
+          flags: backend
+
+  lint-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '20'
+      
+      - name: Install dependencies
+        run: |
+          cd frontend
+          npm ci
+      
+      - name: Verify new components exist
+        run: |
+          cd frontend
+          test -f src/pages/RunDetails.tsx && echo "✓ RunDetails page exists"
+          test -f src/pages/NewRun.tsx && echo "✓ NewRun page exists"
+          test -f src/pages/Home.tsx && echo "✓ Home page exists"
+      
+      - name: Run ESLint
+        run: cd frontend && npm run lint
+      
+      - name: Type check
+        run: cd frontend && npx tsc --noEmit
+      
+      - name: Build frontend
+        run: cd frontend && npm run build
+
+  build-backend:
+    needs: [lint-backend, test-backend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      
+      - name: Build and push backend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/automl-backend:${{ github.sha }}
+            ${{ secrets.DOCKER_USERNAME }}/automl-backend:latest
+          cache-from: type=registry,ref=${{ secrets.DOCKER_USERNAME }}/automl-backend:latest
+          cache-to: type=inline
+
+  build-frontend:
+    needs: [lint-frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      
+      - name: Build and push frontend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/automl-frontend:${{ github.sha }}
+            ${{ secrets.DOCKER_USERNAME }}/automl-frontend:latest
+          cache-from: type=registry,ref=${{ secrets.DOCKER_USERNAME }}/automl-frontend:latest
+          cache-to: type=inline
+
+  deploy-staging:
+    needs: [build-backend, build-frontend]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Install Azure CLI
+        run: |
+          curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+      
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      
+      - name: Deploy backend to Azure Container Instances
+        run: |
+          az container create \
+            --resource-group automl-staging-rg \
+            --name automl-backend-staging \
+            --image ${{ secrets.DOCKER_USERNAME }}/automl-backend:${{ github.sha }} \
+            --dns-name-label automl-backend-staging \
+            --ports 8000 \
+            --environment-variables \
+              DATABASE_URL=${{ secrets.STAGING_DATABASE_URL }} \
+              REDIS_URL=${{ secrets.STAGING_REDIS_URL }} \
+              OLLAMA_BASE_URL=${{ secrets.STAGING_OLLAMA_URL }} \
+              AZURE_STORAGE_CONNECTION_STRING=${{ secrets.STAGING_STORAGE_CONNECTION_STRING }}
+      
+      - name: Deploy frontend to Azure Static Web Apps
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_STAGING }}
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          action: "upload"
+          app_location: "/frontend"
+          output_location: "dist"
+      
+      - name: Run smoke tests
+        run: |
+          echo "Running smoke tests on staging..."
+          sleep 30
+          curl -f https://automl-backend-staging.azurecontainer.io/health || exit 1
+          echo "✓ Staging deployment successful"
+
+  deploy-production:
+    needs: [deploy-staging]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Install Azure CLI
+        run: |
+          curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+      
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      
+      - name: Deploy backend to Azure Container Instances
+        run: |
+          az container create \
+            --resource-group automl-prod-rg \
+            --name automl-backend-prod \
+            --image ${{ secrets.DOCKER_USERNAME }}/automl-backend:${{ github.sha }} \
+            --dns-name-label automl-backend-prod \
+            --ports 8000 \
+            --environment-variables \
+              DATABASE_URL=${{ secrets.PROD_DATABASE_URL }} \
+              REDIS_URL=${{ secrets.PROD_REDIS_URL }} \
+              OLLAMA_BASE_URL=${{ secrets.PROD_OLLAMA_URL }} \
+              AZURE_STORAGE_CONNECTION_STRING=${{ secrets.PROD_STORAGE_CONNECTION_STRING }}
+      
+      - name: Deploy frontend to Azure Static Web Apps
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_PROD }}
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          action: "upload"
+          app_location: "/frontend"
+          output_location: "dist"
+      
+      - name: Run smoke tests
+        run: |
+          echo "Running smoke tests on production..."
+          sleep 30
+          curl -f https://automl-backend-prod.azurecontainer.io/health || exit 1
+          echo "✓ Production deployment successful"
+      
+      - name: Notify deployment
+        run: |
+          echo "🚀 Production deployment completed successfully!"
+          echo "Backend: https://automl-backend-prod.azurecontainer.io"
+          echo "Frontend: https://automl-platform.azurestaticapps.net"

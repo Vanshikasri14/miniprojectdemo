@@ -1,0 +1,6 @@
+AutoML Platform Diagnostic Report 
+Generated: 23-11-2025 22:30:24.06 
+ 
+Python 3.13.7
+pip 25.3 from C:\Users\HP\Downloads\MiniProject\backend\venv\Lib\site-packages\pip (python 3.13)
+v22.18.0
